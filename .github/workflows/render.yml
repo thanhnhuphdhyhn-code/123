@@ -1,0 +1,131 @@
+name: Render vet dac vu ca video
+
+on:
+  workflow_dispatch:
+    inputs:
+      chunk_frames:
+        description: "So khung moi may (15852 khung, toi da 20 may)"
+        required: true
+        default: "793"
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUNBUFFERED: "1"
+  OPENBLAS_NUM_THREADS: "1"
+  OMP_NUM_THREADS: "1"
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      matrix: ${{ steps.chia.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Chia khuc
+        id: chia
+        env:
+          CF: ${{ inputs.chunk_frames }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          tong = 15852
+          try: cf = int(os.environ["CF"])
+          except ValueError: sys.exit("chunk_frames phai la so nguyen")
+          if cf < 1: sys.exit("chunk_frames phai lon hon 0")
+          can = -(-tong // 20)
+          if cf < can: print("chunk_frames qua nho, tang len", can); cf = can
+          q = [{"a": a, "b": min(tong, a + cf)} for a in range(0, tong, cf)]
+          open(os.environ["GITHUB_OUTPUT"], "a").write("matrix=" + json.dumps(q) + "\n")
+          print(len(q), "may:", q)
+          PY
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Kiem tra project.zip va ve thu cac boi canh
+        run: |
+          set -euo pipefail
+          test -f project.zip || { echo "KHONG THAY project.zip o thu muc goc cua repo"; exit 1; }
+          unzip -q -o project.zip
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg gcc > /dev/null
+          pip install -q -r project/requirements.txt
+          (cd project/tech-unlocked-desi-3d-cartoon/engine && gcc -O3 -march=x86-64-v2 -ffast-math -shared -fPIC r3d.c -o r3d.so -lm)
+          python project/film/kiem.py
+
+  render:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        khuc: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Cai dat
+        run: |
+          set -euo pipefail
+          unzip -q -o project.zip
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg gcc > /dev/null
+          pip install -q -r project/requirements.txt
+          (cd project/tech-unlocked-desi-3d-cartoon/engine && gcc -O3 -march=x86-64-v2 -ffast-math -shared -fPIC r3d.c -o r3d.so -lm)
+      - name: Render khung ${{ matrix.khuc.a }} den ${{ matrix.khuc.b }}
+        run: python project/film/chay.py ${{ matrix.khuc.a }} ${{ matrix.khuc.b }} khuc
+      - uses: actions/upload-artifact@v4
+        with:
+          name: khuc-${{ matrix.khuc.a }}
+          path: khuc/khuc_*.mp4
+          if-no-files-found: error
+          retention-days: 2
+
+  ghep:
+    needs: render
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Cai dat
+        run: |
+          set -euo pipefail
+          unzip -q -o project.zip
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg gcc > /dev/null
+          pip install -q -r project/requirements.txt
+          (cd project/tech-unlocked-desi-3d-cartoon/engine && gcc -O3 -march=x86-64-v2 -ffast-math -shared -fPIC r3d.c -o r3d.so -lm)
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: khuc-*
+          path: khuc
+          merge-multiple: true
+      - name: Ghep hinh va tieng, dem khung
+        run: |
+          set -euo pipefail
+          python project/film/ghep.py khuc vet-dac-vu-ca-video.mp4
+          ffprobe -v error -show_entries stream=codec_name,width,height,r_frame_rate,duration -of default=nw=1 vet-dac-vu-ca-video.mp4
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: vet-dac-vu-ca-video
+          path: vet-dac-vu-ca-video.mp4
+          if-no-files-found: warn
+      - name: Xoa cac khuc tam
+        if: success()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts?per_page=100" --jq '.artifacts[] | select(.name | startswith("khuc-")) | .id' | while read -r id; do gh api -X DELETE "repos/${{ github.repository }}/actions/artifacts/$id"; done
